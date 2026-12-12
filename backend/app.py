@@ -2065,57 +2065,70 @@ def get_admin_system_stats():
         return jsonify({'error': 'Admin access required'}), 403
         
     try:
-        from datetime import datetime
-        # Calculate date for last 7 days
-        seven_days_ago = datetime.now() - timedelta(days=7)
-        
-        # 1. Users defined by login (distinct users)
-        # Total
-        total_distinct_users = db.session.query(db.func.count(db.distinct(UserLoginHistory.user_id))).scalar()
-        # Last 7 days
-        recent_distinct_users = db.session.query(db.func.count(db.distinct(UserLoginHistory.user_id)))\
-            .filter(UserLoginHistory.login_timestamp >= seven_days_ago).scalar()
-            
-        # 2. Logins (not distinct)
-        total_logins = UserLoginHistory.query.count()
-        recent_logins = UserLoginHistory.query.filter(UserLoginHistory.login_timestamp >= seven_days_ago).count()
-        
-        # 3. Articles added (from medical_articles.db)
-        conn = get_medical_connection()
-        cursor = conn.cursor()
-        
-        cursor.execute("SELECT COUNT(*) FROM articles")
-        total_articles = cursor.fetchone()[0]
-        
-        cursor.execute("SELECT COUNT(*) FROM articles WHERE created_at >= date('now', '-7 days')")
-        recent_articles = cursor.fetchone()[0]
-        
-        conn.close()
-        
-        # 4. Articles marked as read (UserStudyStatus)
-        total_read = UserStudyStatus.query.filter_by(status='read').count()
-        recent_read = UserStudyStatus.query.filter_by(status='read').filter(UserStudyStatus.created_date >= seven_days_ago).count()
-        
-        # 5. Article clicks
-        total_clicks = ArticleInteraction.query.count()
-        recent_clicks = ArticleInteraction.query.filter(ArticleInteraction.timestamp >= seven_days_ago).count()
-        
-        return jsonify({
-            'total': {
-                'distinct_users': total_distinct_users or 0,
-                'logins': total_logins or 0,
-                'articles_added': total_articles or 0,
-                'articles_read': total_read or 0,
-                'article_clicks': total_clicks or 0
-            },
-            'last_7_days': {
-                'distinct_users': recent_distinct_users or 0,
-                'logins': recent_logins or 0,
-                'articles_added': recent_articles or 0,
-                'articles_read': recent_read or 0,
-                'article_clicks': recent_clicks or 0
-            }
-        })
+        # Timestamps are stored in UTC. "Previous 24 hours" is the day before the last 24 hours,
+        # so admins can tell whether the weekly email or a post elsewhere brought people in.
+        now = datetime.utcnow()
+        windows = {
+            'total': (None, None),
+            'last_7_days': (now - timedelta(days=7), None),
+            'last_24_hours': (now - timedelta(days=1), None),
+            'previous_24_hours': (now - timedelta(days=2), now - timedelta(days=1)),
+        }
+
+        def in_window(query, column, start, end):
+            if start is not None:
+                query = query.filter(column >= start)
+            if end is not None:
+                query = query.filter(column < end)
+            return query
+
+        def sql_window(column, start, end):
+            parts, params = [], []
+            if start is not None:
+                parts.append(f"{column} >= ?")
+                params.append(start.strftime('%Y-%m-%d %H:%M:%S'))
+            if end is not None:
+                parts.append(f"{column} < ?")
+                params.append(end.strftime('%Y-%m-%d %H:%M:%S'))
+            return (' WHERE ' + ' AND '.join(parts)) if parts else '', params
+
+        stats = {}
+        with closing(get_medical_connection()) as conn:
+            for name, (start, end) in windows.items():
+                where, params = sql_window('created_at', start, end)
+                stats[name] = {
+                    'new_signups': in_window(User.query, User.created_at, start, end).count(),
+                    'distinct_users': in_window(
+                        db.session.query(db.func.count(db.distinct(UserLoginHistory.user_id))),
+                        UserLoginHistory.login_timestamp, start, end).scalar() or 0,
+                    'logins': in_window(UserLoginHistory.query, UserLoginHistory.login_timestamp, start, end).count(),
+                    'articles_added': conn.execute(f"SELECT COUNT(*) FROM articles{where}", params).fetchone()[0],
+                    'articles_read': in_window(UserStudyStatus.query.filter_by(status='read'),
+                                               UserStudyStatus.created_date, start, end).count(),
+                    'article_clicks': in_window(ArticleInteraction.query, ArticleInteraction.timestamp, start, end).count(),
+                }
+
+            # When the last weekly email went out, to line it up with the numbers above
+            last_email = None
+            try:
+                row = conn.execute("""SELECT decided_at, recipients_count FROM weekly_emails
+                                      WHERE status = 'sent' AND decided_at IS NOT NULL
+                                      ORDER BY decided_at DESC LIMIT 1""").fetchone()
+                if row:
+                    last_email = {'sent_at': row[0] + 'Z', 'recipients': row[1]}
+            except sqlite3.OperationalError:
+                pass  # weekly email tables not created yet
+
+        # Who joined in the last 24 hours, newest first
+        new_people = User.query.filter(User.created_at >= windows['last_24_hours'][0])\
+            .order_by(User.created_at.desc()).limit(100).all()
+        stats['new_signups_last_24_hours'] = [{
+            'name': u.full_name,
+            'email': u.email,
+            'joined_at': u.created_at.isoformat() + 'Z' if u.created_at else None,
+        } for u in new_people]
+        stats['last_weekly_email'] = last_email
+        return jsonify(stats)
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 

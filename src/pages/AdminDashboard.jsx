@@ -2,6 +2,7 @@ import React, { useState, useEffect } from "react";
 import { User } from "@/api/entities";
 import { localClient } from "@/api/localClient";
 import SuggestionsCard from "@/components/admin/SuggestionsCard";
+import LastDayCard from "@/components/admin/LastDayCard";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -176,6 +177,8 @@ export default function AdminDashboard() {
 
         <SuggestionsCard />
 
+        <LastDayCard stats={systemStats} />
+
         {/* System Stats */}
         <Card className="mb-8">
             <CardHeader>
@@ -195,6 +198,11 @@ export default function AdminDashboard() {
                         </TableRow>
                     </TableHeader>
                     <TableBody>
+                        <TableRow>
+                            <TableCell className="font-medium">New Sign-ups</TableCell>
+                            <TableCell>{systemStats?.total?.new_signups || 0}</TableCell>
+                            <TableCell>{systemStats?.last_7_days?.new_signups || 0}</TableCell>
+                        </TableRow>
                         <TableRow>
                             <TableCell className="font-medium">Active Users (defined by login)</TableCell>
                             <TableCell>{systemStats?.total?.distinct_users || 0}</TableCell>
